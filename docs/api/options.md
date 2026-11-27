@@ -1,0 +1,3 @@
+# rammappy.options
+
+::: rammappy.options

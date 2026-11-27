@@ -1,0 +1,3 @@
+# rammappy.exceptions
+
+::: rammappy.exceptions
