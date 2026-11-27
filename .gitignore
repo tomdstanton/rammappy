@@ -243,3 +243,4 @@ rammap-core/
 .cargo/
 docs/index.md
 docs/contributing.md
+docs/CHANGELOG.md

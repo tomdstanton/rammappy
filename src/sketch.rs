@@ -1,20 +1,21 @@
+use crate::align::strand_py;
+use crate::buffer::{ByteInput, ColumnBuffer};
+use crate::exceptions::format_err;
+use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use rammap::align::sketch::{MinimizerSketcher as RustMinimizerSketcher, Sketcher};
+use pyo3::types::PyMemoryView;
+use rammap::align::sketch::{
+    Minimizer as RustMinimizer, MinimizerSketcher as RustMinimizerSketcher,
+    Sketcher as RustSketcherTrait,
+};
 use rammap::align::strobemer::RandstrobeSketcher as RustRandstrobeSketcher;
 use rammap::align::syncmer::SyncmerSketcher as RustSyncmerSketcher;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Represents a k-mer sketch (minimizer, syncmer, etc.).
-///
-/// Contains the genomic coordinate and the hash value.
-///
-/// Attributes:
-///     x (int): The 64-bit integer combining the genomic coordinate and other metadata.
-///     y (int): The 64-bit hash value of the k-mer.
-#[gen_stub_pyclass]
-#[pyclass(module = "rammappy._rammappy", from_py_object)]
-#[derive(Clone)]
+/// Single k-mer / strobemer seed with both decoded attributes and raw packed `(x, y)` words.
+#[pyclass(module = "rammappy._rammappy", frozen, eq, from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Minimizer {
     #[pyo3(get)]
     pub x: u64,
@@ -22,177 +23,365 @@ pub struct Minimizer {
     pub y: u64,
 }
 
-/// A sketcher that extracts minimizers from sequences.
-///
-/// Minimizers are the lexicographically smallest k-mers in a sliding window of size w.
-///
-/// Examples:
-///     >>> from rammappy.sketch import MinimizerSketcher
-///     >>> sketcher = MinimizerSketcher(k=15, w=10)
-///     >>> sketcher.sketch(b"ATGCGTACGATCGATC")
-///     [<Minimizer object at ...>, ...]
-#[gen_stub_pyclass]
-#[pyclass(module = "rammappy._rammappy")]
-pub struct MinimizerSketcher {
-    inner: RustMinimizerSketcher,
+#[pymethods]
+impl Minimizer {
+    /// Canonical invertible 64-bit k-mer / strobemer hash (`x >> 8`).
+    #[getter]
+    fn hash(&self) -> u64 {
+        self.x >> 8
+    }
+
+    /// Span of bases covered by the seed (`x & 0xFF`).
+    #[getter]
+    fn span(&self) -> u32 {
+        (self.x & 0xFF) as u32
+    }
+
+    /// Encoded sequence coordinate (`(y as u32) >> 1`).
+    #[getter]
+    fn position(&self) -> u32 {
+        (self.y as u32) >> 1
+    }
+
+    /// Canonical strand selected for this seed (`y & 1`).
+    #[getter]
+    fn strand<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        strand_py(py, (self.y & 1) == 0)
+    }
+
+    /// Reference/read numeric identifier stored in upper 32 bits of `y`.
+    #[getter]
+    fn rid(&self) -> u32 {
+        (self.y >> 32) as u32
+    }
+
+    fn __repr__(&self) -> String {
+        let s = if (self.y & 1) == 0 { "+" } else { "-" };
+        format!(
+            "Minimizer(pos={}, span={}, strand={:?}, hash=0x{:x})",
+            self.position(),
+            self.span(),
+            s,
+            self.hash()
+        )
+    }
 }
 
-#[gen_stub_pymethods]
+pub(crate) struct SketchData {
+    pub x: Vec<u64>,
+    pub y: Vec<u64>,
+    pub hashes: Vec<u64>,
+    pub positions: Vec<u32>,
+    pub spans: Vec<u8>,
+    pub strands: Vec<i8>,
+}
+
+impl SketchData {
+    fn from_raw(raw: Vec<RustMinimizer>) -> Self {
+        let n = raw.len();
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut hashes = Vec::with_capacity(n);
+        let mut positions = Vec::with_capacity(n);
+        let mut spans = Vec::with_capacity(n);
+        let mut strands = Vec::with_capacity(n);
+
+        for m in raw {
+            x.push(m.x);
+            y.push(m.y);
+            hashes.push(m.x >> 8);
+            positions.push((m.y as u32) >> 1);
+            spans.push((m.x & 0xFF) as u8);
+            strands.push(if (m.y & 1) == 0 { 1 } else { -1 });
+        }
+
+        Self {
+            x,
+            y,
+            hashes,
+            positions,
+            spans,
+            strands,
+        }
+    }
+}
+
+/// Immutable sequence of sketched seeds supporting both `Sequence[Minimizer]`
+/// indexing and zero-copy PEP 3118 `memoryview` columns.
+#[pyclass(module = "rammappy._rammappy", frozen)]
+pub struct Sketch {
+    data: Arc<SketchData>,
+}
+
+#[pymethods]
+impl Sketch {
+    fn __len__(&self) -> usize {
+        self.data.x.len()
+    }
+
+    fn __bool__(&self) -> bool {
+        !self.data.x.is_empty()
+    }
+
+    fn __getitem__(&self, index: isize) -> PyResult<Minimizer> {
+        let len = self.data.x.len() as isize;
+        let idx = if index < 0 { len + index } else { index };
+        if idx < 0 || idx >= len {
+            return Err(PyIndexError::new_err("Sketch index out of range"));
+        }
+        let i = idx as usize;
+        Ok(Minimizer {
+            x: self.data.x[i],
+            y: self.data.y[i],
+        })
+    }
+
+    fn __iter__(&self) -> SketchIterator {
+        SketchIterator {
+            data: self.data.clone(),
+            pos: AtomicUsize::new(0),
+        }
+    }
+
+    /// Zero-copy `memoryview` (`format='Q'`, `uint64`) of raw `x` words.
+    #[getter]
+    fn x<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMemoryView>> {
+        unsafe { ColumnBuffer::memoryview_from_slice(py, self.data.clone(), &self.data.x) }
+    }
+
+    /// Zero-copy `memoryview` (`format='Q'`, `uint64`) of raw `y` words.
+    #[getter]
+    fn y<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMemoryView>> {
+        unsafe { ColumnBuffer::memoryview_from_slice(py, self.data.clone(), &self.data.y) }
+    }
+
+    /// Zero-copy `memoryview` (`format='Q'`, `uint64`) of seed hashes.
+    #[getter]
+    fn hashes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMemoryView>> {
+        unsafe { ColumnBuffer::memoryview_from_slice(py, self.data.clone(), &self.data.hashes) }
+    }
+
+    /// Zero-copy `memoryview` (`format='I'`, `uint32`) of seed positions.
+    #[getter]
+    fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMemoryView>> {
+        unsafe { ColumnBuffer::memoryview_from_slice(py, self.data.clone(), &self.data.positions) }
+    }
+
+    /// Zero-copy `memoryview` (`format='B'`, `uint8`) of seed spans.
+    #[getter]
+    fn spans<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMemoryView>> {
+        unsafe { ColumnBuffer::memoryview_from_slice(py, self.data.clone(), &self.data.spans) }
+    }
+
+    /// Zero-copy `memoryview` (`format='b'`, `int8`: `+1` Forward, `-1` Reverse) of seed strands.
+    #[getter]
+    fn strands<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMemoryView>> {
+        unsafe { ColumnBuffer::memoryview_from_slice(py, self.data.clone(), &self.data.strands) }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Sketch(len={})", self.data.x.len())
+    }
+}
+
+#[pyclass(module = "rammappy._rammappy", frozen)]
+pub struct SketchIterator {
+    data: Arc<SketchData>,
+    pos: AtomicUsize,
+}
+
+#[pymethods]
+impl SketchIterator {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&self) -> Option<Minimizer> {
+        let i = self.pos.fetch_add(1, Ordering::Relaxed);
+        if i < self.data.x.len() {
+            Some(Minimizer {
+                x: self.data.x[i],
+                y: self.data.y[i],
+            })
+        } else {
+            None
+        }
+    }
+}
+
+enum SketcherBackend {
+    Minimizer(RustMinimizerSketcher),
+    Syncmer(RustSyncmerSketcher),
+    Randstrobe(RustRandstrobeSketcher),
+}
+
+// SAFETY: All three sketcher structs contain only `usize` and `bool` configuration fields.
+unsafe impl Send for SketcherBackend {}
+unsafe impl Sync for SketcherBackend {}
+
+/// Abstract base class for sequence k-mer / strobemer sketchers.
+#[pyclass(module = "rammappy._rammappy", frozen, subclass)]
+pub struct Sketcher {
+    backend: SketcherBackend,
+}
+
+#[pymethods]
+impl Sketcher {
+    /// K-mer (or strobe) length `k`.
+    #[getter]
+    fn k(&self) -> usize {
+        match &self.backend {
+            SketcherBackend::Minimizer(s) => s.k,
+            SketcherBackend::Syncmer(s) => s.k,
+            SketcherBackend::Randstrobe(s) => s.k,
+        }
+    }
+
+    /// Extract seeds from any 1D contiguous byte buffer (`bytes`, `bytearray`, `memoryview`, `mmap`).
+    #[pyo3(signature = (seq, *, rid=0))]
+    fn sketch(&self, py: Python<'_>, seq: ByteInput, rid: usize) -> Sketch {
+        let data = py.detach(|| {
+            let bytes = seq.as_slice();
+            let mut out = Vec::new();
+            match &self.backend {
+                SketcherBackend::Minimizer(s) => s.sketch(bytes, bytes.len(), rid, &mut out),
+                SketcherBackend::Syncmer(s) => s.sketch(bytes, bytes.len(), rid, &mut out),
+                SketcherBackend::Randstrobe(s) => s.sketch(bytes, bytes.len(), rid, &mut out),
+            }
+            SketchData::from_raw(out)
+        });
+        Sketch {
+            data: Arc::new(data),
+        }
+    }
+}
+
+/// Sliding-window `(k, w)` minimizer sketcher.
+#[pyclass(module = "rammappy._rammappy", frozen, extends = Sketcher)]
+pub struct MinimizerSketcher {
+    #[pyo3(get)]
+    w: usize,
+    #[pyo3(get)]
+    is_hpc: bool,
+}
+
 #[pymethods]
 impl MinimizerSketcher {
-    /// Initialize a new MinimizerSketcher.
-    ///
-    /// Args:
-    ///     k (int): The k-mer size.
-    ///     w (int): The window size.
-    ///
-    /// Returns:
-    ///     MinimizerSketcher: The initialized sketcher.
     #[new]
-    pub fn new(k: usize, w: usize) -> Self {
-        Self {
-            inner: RustMinimizerSketcher {
-                k,
-                w,
-                is_hpc: false,
-            },
+    #[pyo3(signature = (k, w, *, is_hpc=false))]
+    fn new(k: usize, w: usize, is_hpc: bool) -> PyResult<PyClassInitializer<Self>> {
+        if k == 0 || k > 28 {
+            return Err(format_err(format!(
+                "MinimizerSketcher k must be in 1..=28, got {k}"
+            )));
         }
+        if w == 0 || w >= 256 {
+            return Err(format_err(format!(
+                "MinimizerSketcher w must be in 1..=255, got {w}"
+            )));
+        }
+        let inner = RustMinimizerSketcher { w, k, is_hpc };
+        let base = Sketcher {
+            backend: SketcherBackend::Minimizer(inner),
+        };
+        Ok(PyClassInitializer::from(base).add_subclass(Self { w, is_hpc }))
     }
 
-    /// Extract minimizers from a byte string sequence.
-    ///
-    /// Args:
-    ///     seq (bytes): The sequence to sketch.
-    ///
-    /// Returns:
-    ///     list[Minimizer]: A list of minimizer objects.
-    fn sketch(&self, seq: &Bound<'_, PyBytes>) -> Vec<Minimizer> {
-        let seq_bytes = seq.as_bytes();
-        let mut out = Vec::new();
-        self.inner.sketch(seq_bytes, seq_bytes.len(), 0, &mut out);
-        out.into_iter()
-            .map(|m| Minimizer { x: m.x, y: m.y })
-            .collect()
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        format!(
+            "MinimizerSketcher(k={}, w={}, is_hpc={})",
+            slf.as_super().k(),
+            slf.w,
+            slf.is_hpc
+        )
     }
 }
 
-/// A sketcher that extracts syncmers from sequences.
-///
-/// Syncmers provide a more evenly spaced sampling of sequences compared to minimizers.
-///
-/// Examples:
-///     >>> from rammappy.sketch import SyncmerSketcher
-///     >>> sketcher = SyncmerSketcher(k=15, s=5)
-///     >>> sketcher.sketch(b"ATGCGTACGATCGATC")
-///     [<Minimizer object at ...>, ...]
-#[gen_stub_pyclass]
-#[pyclass(module = "rammappy._rammappy")]
+/// Open `(k, s)` syncmer sketcher.
+#[pyclass(module = "rammappy._rammappy", frozen, extends = Sketcher)]
 pub struct SyncmerSketcher {
-    inner: RustSyncmerSketcher,
+    #[pyo3(get)]
+    s: usize,
 }
 
-#[gen_stub_pymethods]
 #[pymethods]
 impl SyncmerSketcher {
-    /// Create a new SyncmerSketcher.
-    ///
-    /// Args:
-    ///     k (int): The k-mer size.
-    ///     s (int): The s-mer size.
-    ///
-    /// Returns:
-    ///     SyncmerSketcher: The initialized sketcher.
     #[new]
-    fn new(k: usize, s: usize) -> Self {
-        Self {
-            inner: RustSyncmerSketcher::new(k, s),
+    fn new(k: usize, s: usize) -> PyResult<PyClassInitializer<Self>> {
+        if k <= 1 || k > 28 {
+            return Err(format_err(format!(
+                "SyncmerSketcher k must be in 2..=28, got {k}"
+            )));
         }
+        if s == 0 || s >= k {
+            return Err(format_err(format!(
+                "SyncmerSketcher s must be in 1..k (k={k}), got {s}"
+            )));
+        }
+        let inner = RustSyncmerSketcher::new(k, s);
+        let base = Sketcher {
+            backend: SketcherBackend::Syncmer(inner),
+        };
+        Ok(PyClassInitializer::from(base).add_subclass(Self { s }))
     }
 
-    /// Extract syncmers from a byte string sequence.
-    ///
-    /// Args:
-    ///     seq (bytes): The sequence to sketch.
-    ///
-    /// Returns:
-    ///     list[Minimizer]: A list of syncmer objects.
-    fn sketch(&self, seq: &Bound<'_, PyBytes>) -> Vec<Minimizer> {
-        let seq_bytes = seq.as_bytes();
-        let mut out = Vec::new();
-        self.inner.sketch(seq_bytes, seq_bytes.len(), 0, &mut out);
-        out.into_iter()
-            .map(|m| Minimizer { x: m.x, y: m.y })
-            .collect()
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        format!("SyncmerSketcher(k={}, s={})", slf.as_super().k(), slf.s)
     }
 }
 
-/// A sketcher that extracts randstrobes from sequences.
-///
-/// Randstrobes are combinations of k-mers that provide more resilient matching.
-///
-/// Examples:
-///     >>> from rammappy.sketch import RandstrobeSketcher
-///     >>> sketcher = RandstrobeSketcher(k=15, w_min=10, w_max=30)
-///     >>> sketcher.sketch(b"ATGCGTACGATCGATC")
-///     [<Minimizer object at ...>, ...]
-#[gen_stub_pyclass]
-#[pyclass(module = "rammappy._rammappy")]
+/// Order-2 `(k, w_min, w_max)` randstrobe sketcher.
+#[pyclass(module = "rammappy._rammappy", frozen, extends = Sketcher)]
 pub struct RandstrobeSketcher {
-    inner: RustRandstrobeSketcher,
+    #[pyo3(get)]
+    w_min: usize,
+    #[pyo3(get)]
+    w_max: usize,
 }
 
-#[gen_stub_pymethods]
 #[pymethods]
 impl RandstrobeSketcher {
-    /// Create a new RandstrobeSketcher.
-    ///
-    /// Args:
-    ///     k (int): The k-mer size.
-    ///     w_min (int): The minimum window size.
-    ///     w_max (int): The maximum window size.
-    ///
-    /// Returns:
-    ///     RandstrobeSketcher: The initialized sketcher.
     #[new]
-    fn new(k: usize, w_min: usize, w_max: usize) -> Self {
-        Self {
-            inner: RustRandstrobeSketcher::new(k, w_min, w_max),
+    fn new(k: usize, w_min: usize, w_max: usize) -> PyResult<PyClassInitializer<Self>> {
+        if k == 0 || k > 14 {
+            return Err(format_err(format!(
+                "RandstrobeSketcher k must be in 1..=14, got {k}"
+            )));
         }
+        if w_min < k {
+            return Err(format_err(format!(
+                "RandstrobeSketcher w_min ({w_min}) must be >= k ({k})"
+            )));
+        }
+        if w_max < w_min {
+            return Err(format_err(format!(
+                "RandstrobeSketcher w_max ({w_max}) must be >= w_min ({w_min})"
+            )));
+        }
+        let inner = RustRandstrobeSketcher::new(k, w_min, w_max);
+        let base = Sketcher {
+            backend: SketcherBackend::Randstrobe(inner),
+        };
+        Ok(PyClassInitializer::from(base).add_subclass(Self { w_min, w_max }))
     }
 
-    /// Extract randstrobes from a byte string sequence.
-    ///
-    /// Args:
-    ///     seq (bytes): The sequence to sketch.
-    ///
-    /// Returns:
-    ///     list[Minimizer]: A list of randstrobe objects.
-    fn sketch(&self, seq: &Bound<'_, PyBytes>) -> Vec<Minimizer> {
-        let seq_bytes = seq.as_bytes();
-        let mut out = Vec::new();
-        self.inner.sketch(seq_bytes, seq_bytes.len(), 0, &mut out);
-        out.into_iter()
-            .map(|m| Minimizer { x: m.x, y: m.y })
-            .collect()
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        format!(
+            "RandstrobeSketcher(k={}, w_min={}, w_max={})",
+            slf.as_super().k(),
+            slf.w_min,
+            slf.w_max
+        )
     }
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    if let Err(e) = m.add_class::<Minimizer>() {
-        println!("Error adding Minimizer: {:?}", e);
-        return Err(e);
-    }
-    if let Err(e) = m.add_class::<MinimizerSketcher>() {
-        println!("Error adding MinimizerSketcher: {:?}", e);
-        return Err(e);
-    }
-    if let Err(e) = m.add_class::<SyncmerSketcher>() {
-        println!("Error adding SyncmerSketcher: {:?}", e);
-        return Err(e);
-    }
-    if let Err(e) = m.add_class::<RandstrobeSketcher>() {
-        println!("Error adding RandstrobeSketcher: {:?}", e);
-        return Err(e);
-    }
+    m.add_class::<Minimizer>()?;
+    m.add_class::<Sketch>()?;
+    m.add_class::<SketchIterator>()?;
+    m.add_class::<Sketcher>()?;
+    m.add_class::<MinimizerSketcher>()?;
+    m.add_class::<SyncmerSketcher>()?;
+    m.add_class::<RandstrobeSketcher>()?;
     Ok(())
 }

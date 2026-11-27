@@ -8,22 +8,18 @@ default:
 
 # --- Development ---
 
-# Install dependencies, build the extension in development mode, and generate python stubs
+# Install dependencies and build the extension in development mode
 install:
-    uv venv --allow-existing
-    uv pip install -e .
-    cargo run --bin stub_gen --no-default-features
-    uv run python -c "f = 'python/rammappy/_rammappy/__init__.pyi'; content = open(f).read(); open(f, 'w').write(content.replace('_rammappy.Mapping', 'Mapping').replace('class CigarOp(enum.Enum):', 'class CigarOp(enum.IntEnum):'))"
-    uv run black python/rammappy/_rammappy/__init__.pyi
+    uv sync
 
 
-# Build the Rust extension in release mode
+# Build the Rust extension in development mode
 build:
-    uv venv --allow-existing
-    uv pip install -e .
+    uv sync
 
 # Run the test suite
 test: install
+    cargo nextest run --no-default-features
     uv run pytest tests/
 
 # --- Linting & Formatting ---
@@ -43,7 +39,7 @@ fmt-rust:
 
 # Format Python code
 fmt-python:
-    uv run black .
+    uv run ruff format .
 
 # Check Rust formatting
 fmt-check-rust:
@@ -51,7 +47,7 @@ fmt-check-rust:
 
 # Check Python formatting
 fmt-check-python:
-    uv run black --check .
+    uv run ruff format --check .
 
 # Lint Rust code
 lint-rust:
@@ -87,6 +83,7 @@ docs:
     mkdir -p docs
     cp README.md docs/index.md
     cp CONTRIBUTING.md docs/contributing.md
+    cp CHANGELOG.md docs/CHANGELOG.md
     uv run zensical serve
 
 # Test if documentation can be built without warnings or errors
@@ -94,6 +91,7 @@ docs-test:
     mkdir -p docs
     cp README.md docs/index.md
     cp CONTRIBUTING.md docs/contributing.md
+    cp CHANGELOG.md docs/CHANGELOG.md
     uv run zensical build -s
 
 # Build the documentation into a static site
@@ -101,6 +99,7 @@ docs-build:
     mkdir -p docs
     cp README.md docs/index.md
     cp CONTRIBUTING.md docs/contributing.md
+    cp CHANGELOG.md docs/CHANGELOG.md
     uv run zensical build
 
 # --- Cleanup ---
@@ -113,5 +112,5 @@ clean:
     rm -rf rammappy
     rm -rf target/wheels
     rm -rf site
-    rm -f docs/index.md docs/contributing.md
+    rm -f docs/index.md docs/contributing.md docs/CHANGELOG.md
     find . -type d -name "__pycache__" -exec rm -rf {} +

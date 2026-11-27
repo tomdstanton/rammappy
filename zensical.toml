@@ -9,10 +9,13 @@ nav = [
     { "API Reference" = [
         { "Overview" = "api/index.md" },
         { "Align" = "api/align.md" },
+        { "Options & Flags" = "api/options.md" },
         { "Sketch" = "api/sketch.md" },
-        { "IO / FASTA" = "api/fasta.md" }
+        { "IO / FASTA" = "api/fasta.md" },
+        { "Exceptions" = "api/exceptions.md" },
     ] },
     { "Development" = [
+        { "Changelog" = "CHANGELOG.md" },
         { "Contributing" = "contributing.md" }
     ] },
  # { "Performance & Benchmarks" = "benchmarks.md" },

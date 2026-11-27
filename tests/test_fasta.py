@@ -1,90 +1,124 @@
 from pathlib import Path
+from typing import Any, cast
 
+import pytest
 import rammappy
 
 
-def test_record():
-    r = rammappy.Record("seq1", "desc1", b"ACGT", b"IIII")
-    assert r.name == "seq1"
-    assert r.description == "desc1"
+def test_record_construction_and_views():
+    r = rammappy.Record(b"seq1", b"ACGT", description=b"desc1", quality=b"IIII")
+    assert r.name == b"seq1"
+    assert r.description == b"desc1"
     assert r.sequence == b"ACGT"
     assert r.quality == b"IIII"
+    assert len(r) == 4
+
+    mv = memoryview(r)
+    assert mv.readonly
+    assert mv.format == "B"
+    assert bytes(mv) == b"ACGT"
+    assert bytes(r.sequence_view) == b"ACGT"
+    assert r.quality_view is not None
+    assert bytes(r.quality_view) == b"IIII"
+
+    r_equal = rammappy.Record(
+        bytearray(b"seq1"), memoryview(b"XXACGTYY")[2:6], description=b"desc1", quality=b"IIII"
+    )
+    assert r == r_equal
 
 
-def test_fastx_reader(tmp_path: Path):
+def test_record_rejects_str_and_mismatched_quality():
+    with pytest.raises(TypeError):
+        rammappy.Record(cast(Any, "seq1"), b"ACGT")
+
+    with pytest.raises(TypeError):
+        rammappy.Record(b"seq1", cast(Any, "ACGT"))
+
+    with pytest.raises(rammappy.FormatError):
+        rammappy.Record(b"seq1", b"ACGT", quality=b"II")
+
+
+def test_fastx_reader_iteration_and_context_manager(tmp_path: Path):
     fa_file = tmp_path / "test.fa"
-    fa_file.write_text(">seq1\nACGT\n>seq2\nGGGG")
+    fa_file.write_text(">seq1 first\nACGT\n>seq2\nGGGG\n")
 
-    reader = rammappy.FastxReader(str(fa_file))
-    records = list(reader)
+    with rammappy.FastxReader(fa_file) as reader:
+        assert not reader.closed
+        records = list(reader)
+        assert len(records) == 2
+        assert records[0].name == b"seq1"
+        assert records[0].description == b"first"
+        assert records[0].sequence == b"ACGT"
+        assert records[0].quality is None
+        assert records[1].name == b"seq2"
+        assert records[1].sequence == b"GGGG"
 
-    assert len(records) == 2
-
-    r0 = records[0]
-    assert r0 is not None
-    assert r0.name == "seq1"
-    assert r0.sequence == b"ACGT"
-    assert r0.quality is None
-
-    r1 = records[1]
-    assert r1 is not None
-    assert r1.name == "seq2"
-    assert r1.sequence == b"GGGG"
-    assert r1.quality is None
+    assert reader.closed
+    with pytest.raises(rammappy.FormatError):
+        next(reader)
 
 
-def test_read_fasta(tmp_path: Path):
-    fa_file = tmp_path / "test.fa"
-    fa_file.write_text(">seq1\nACGT\n>seq2\nGGGG")
+def test_fastx_reader_propagates_corrupt_format_error(tmp_path: Path):
+    bad_file = tmp_path / "bad.fa"
+    bad_file.write_bytes(b"not a fasta or fastq file\nsecond line\n")
 
-    seqs = rammappy.read_fasta(str(fa_file))
+    reader = rammappy.FastxReader(bad_file)
+    with pytest.raises(rammappy.FormatError) as exc_info:
+        next(reader)
+    assert isinstance(exc_info.value, ValueError)
+    assert isinstance(exc_info.value, rammappy.RammappyError)
+
+    missing = tmp_path / "does_not_exist.fa"
+    with pytest.raises(rammappy.IndexIOError) as io_exc:
+        rammappy.FastxReader(missing)
+    assert isinstance(io_exc.value, OSError)
+
+
+def test_read_fasta_and_read_batch(tmp_path: Path):
+    fa_file = tmp_path / "batch.fa"
+    fa_file.write_text(">seq1\nACGTACGT\n>seq2\nGGGGCCCC\n")
+
+    seqs = rammappy.read_fasta(fa_file)
     assert len(seqs) == 2
-    assert seqs[0] == ("seq1", b"ACGT")
-    assert seqs[1] == ("seq2", b"GGGG")
+    assert isinstance(seqs[0], rammappy.Record)
+    assert seqs[0] == rammappy.Record(b"seq1", b"ACGTACGT")
+    assert seqs[1] == rammappy.Record(b"seq2", b"GGGGCCCC")
+
+    # Record list feeds directly into Index.build with zero conversion
+    idx = rammappy.Index.build(seqs)
+    assert idx.seq_names == [b"seq1", b"seq2"]
+
+    with rammappy.FastxReader(fa_file) as reader:
+        batch, is_eof = reader.read_batch(4)
+        assert len(batch) == 1
+        assert batch[0].name == b"seq1"
+        assert not is_eof
+        rest, is_eof2 = reader.read_batch(100)
+        assert len(rest) == 1
+        assert rest[0].name == b"seq2"
+        assert is_eof2
 
 
-def test_parse_fasta_bytes():
-    data = b">seq1\nACGT\n>seq2\nGGGG\n"
-    seqs = rammappy.parse_fasta_bytes(data)
-    assert len(seqs) == 2
-    assert seqs[0] == ("seq1", b"ACGT")
-    assert seqs[1] == ("seq2", b"GGGG")
+def test_streamers_inherit_sequence_streamer():
+    fa = rammappy.FastaStreamer(rna_to_dna=True)
+    fq = rammappy.FastqStreamer(rna_to_dna=False)
+    assert isinstance(fa, rammappy.SequenceStreamer)
+    assert isinstance(fq, rammappy.SequenceStreamer)
+    assert fa.rna_to_dna is True
+    assert fq.rna_to_dna is False
 
+    # Abstract base cannot be instantiated directly
+    with pytest.raises(TypeError):
+        rammappy.SequenceStreamer()
 
-def test_fasta_streamer():
-    streamer = rammappy.FastaStreamer(rna_to_dna=False)
-    streamer.push(b">seq1\nACGT\n>seq2\n")
+    fa.push(memoryview(b">s1\nACGU\n>s2\n"))
+    ready = list(fa)
+    assert ready == [rammappy.Record(b"s1", b"ACGT")]
 
-    # First record should be ready
-    r1 = streamer.next_record()
-    assert r1 is not None
-    assert r1 == ("seq1", b"ACGT")
+    fa.push(bytearray(b"UUUU\n"))
+    fa.finalize()
+    assert list(fa) == [rammappy.Record(b"s2", b"TTTT")]
 
-    # Second is not ready yet
-    assert streamer.next_record() is None
-
-    # Push the rest
-    streamer.push(b"GGGG\n")
-    streamer.finalize()
-
-    r2 = streamer.next_record()
-    assert r2 is not None
-    assert r2 == ("seq2", b"GGGG")
-
-
-def test_fastq_streamer():
-    streamer = rammappy.FastqStreamer(rna_to_dna=False)
-    streamer.push(b"@r1\nACGT\n+\n!!!!\n@r2\nG")
-
-    r1 = streamer.next_record()
-    assert r1 is not None
-    assert r1 == ("r1", b"ACGT")
-
-    assert streamer.next_record() is None
-
-    streamer.push(b"GGG\n+\nIIII\n")
-    streamer.finalize()
-
-    r2 = streamer.next_record()
-    assert r2 is not None
-    assert r2 == ("r2", b"GGGG")
+    fq.push(b"@r1\nACGU\n+\nIIII\n")
+    fq.finalize()
+    assert list(fq) == [rammappy.Record(b"r1", b"ACGU")]

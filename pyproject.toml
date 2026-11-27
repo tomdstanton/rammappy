@@ -1,7 +1,7 @@
 [project]
 name = "rammappy"
 description = "A Python interface to rammap, the Rust implementation of minimap2"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = []
 license = {file = "LICENSE"}
 dynamic = ["version"]
@@ -18,8 +18,6 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: PyPy",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -46,7 +44,6 @@ docs = [
 ]
 bench = ["pytest-benchmark>=5.2.3"]
 dev = [
-    "black>=25.11.0", 
     "ruff>=0.15.21", 
     "ty>=0.0.59", 
     "maturin>=1.5,<2.0",
@@ -65,26 +62,13 @@ python-source = "python"
 module-name = "rammappy._rammappy"
 profile = "release"
 
-[tool.black]
-line-length = 100
-include = '\.pyi?$'
-exclude = '''
-/(
-    \.egg
-  | \.git
-  | \.hg
-  | \.mypy_cache
-  | \.nox
-  | \.tox
-  | \.venv
-  | \venv
-  | _build
-  | buck-out
-  | build
-  | dist
-  | setup.py
-)/
-'''
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "src/**/*.rs" },
+]
 
 [tool.ty]
 # Typecheck everything and disallow untyped definitions by enabling strict checks
@@ -99,6 +83,6 @@ ignore = ["E501"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
 fix = true
-exclude = ["scratch_benchmark.py", "*.pyi"]
+exclude = ["scratch_benchmark.py"]

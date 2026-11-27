@@ -3,15 +3,17 @@ from ._rammappy import (
     FastqStreamer,
     FastxReader,
     Record,
+    SequenceStreamer,
     parse_fasta_bytes,
     read_fasta,
 )
 
 __all__ = [
-    "FastxReader",
-    "Record",
     "FastaStreamer",
     "FastqStreamer",
-    "read_fasta",
+    "FastxReader",
+    "Record",
+    "SequenceStreamer",
     "parse_fasta_bytes",
+    "read_fasta",
 ]

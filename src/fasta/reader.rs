@@ -1,115 +1,149 @@
+use crate::buffer::ByteInput;
+use crate::exceptions::{format_err, index_io_err};
 use crate::fasta::record::Record;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
-use rammap::fasta::Reader as RustFastxReader;
+use rammap::fasta::{FastxError, Reader as RustFastxReader};
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
-type PySeq<'py> = (String, Bound<'py, PyBytes>);
-
-/// A reader for parsing FASTA/FASTQ files.
-///
-/// The `FastxReader` allows parsing of uncompressed or gzip-compressed
-/// FASTA/FASTQ files and acts as a Python iterator, yielding sequence records.
-///
-/// Examples:
-///     >>> from rammappy import FastxReader
-///     >>> reader = FastxReader("test.fa")
-///     >>> for record in reader:
-///     ...     print(f"{record.name}: {record.sequence}")
-#[gen_stub_pyclass]
-#[pyclass(module = "rammappy._rammappy", unsendable)]
-pub struct FastxReader {
-    reader: RustFastxReader<Box<dyn std::io::BufRead + Send>>,
+pub(crate) fn fastx_err_to_py(err: FastxError) -> PyErr {
+    match err {
+        FastxError::Io(io_err) => index_io_err(io_err.to_string()),
+        other => format_err(other.to_string()),
+    }
 }
 
-#[gen_stub_pymethods]
+pub(crate) fn io_or_format_err(err: std::io::Error) -> PyErr {
+    if err.kind() == std::io::ErrorKind::InvalidData {
+        format_err(err.to_string())
+    } else {
+        index_io_err(err.to_string())
+    }
+}
+
+/// Sequential reader for uncompressed or gzip-compressed FASTA/FASTQ files.
+///
+/// Supports direct iteration (`for rec in FastxReader(path):`) as well as
+/// optional deterministic file-descriptor cleanup via `with FastxReader(path) as r:`.
+#[pyclass(module = "rammappy._rammappy", frozen)]
+pub struct FastxReader {
+    reader: Mutex<Option<RustFastxReader<Box<dyn BufRead + Send>>>>,
+}
+
 #[pymethods]
 impl FastxReader {
-    /// Open a FASTA/FASTQ file for reading.
-    ///
-    /// Args:
-    ///     path (os.PathLike): The file path to read from. Supports `.gz` compression.
-    ///
-    /// Returns:
-    ///     FastxReader: An iterator over the sequence records.
-    ///
-    /// Raises:
-    ///     IOError: If the file cannot be opened.
     #[new]
-    fn new(path: std::path::PathBuf) -> PyResult<Self> {
-        let reader = rammap::fasta::open(path)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        Ok(Self { reader })
+    fn new(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        let reader = py
+            .detach(move || rammap::fasta::open(path))
+            .map_err(io_or_format_err)?;
+        Ok(Self {
+            reader: Mutex::new(Some(reader)),
+        })
+    }
+
+    /// Whether the underlying file handle has been explicitly closed.
+    #[getter]
+    fn closed(&self) -> PyResult<bool> {
+        let guard = self
+            .reader
+            .lock()
+            .map_err(|_| format_err("FastxReader lock poisoned"))?;
+        Ok(guard.is_none())
+    }
+
+    /// Deterministically close the underlying OS file descriptor.
+    fn close(&self) -> PyResult<()> {
+        let mut guard = self
+            .reader
+            .lock()
+            .map_err(|_| format_err("FastxReader lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.closed()? {
+            return Err(format_err("cannot enter closed FastxReader"));
+        }
+        Ok(slf)
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    /// Return the next sequence record.
-    ///
-    /// Yields:
-    ///     Record: The sequence record.
-    fn __next__(&mut self) -> Option<Record> {
-        match self.reader.read_next() {
-            Ok(Some(rec)) => Some(Record { inner: rec }),
-            _ => None,
-        }
-    }
-
-    /// Read sequences until cumulative bases exceed batch_size.
-    /// Returns (seqs, is_eof). Caller can call again for the next batch.
-    fn read_batch<'py>(
-        &mut self,
-        py: Python<'py>,
-        batch_size: u64,
-    ) -> PyResult<(Vec<PySeq<'py>>, bool)> {
-        match self.reader.read_batch(batch_size) {
-            Ok((seqs, is_eof)) => {
-                let py_seqs = seqs
-                    .into_iter()
-                    .map(|(n, s)| (n, PyBytes::new(py, &s)))
-                    .collect();
-                Ok((py_seqs, is_eof))
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Record>> {
+        py.detach(|| {
+            let mut guard = self
+                .reader
+                .lock()
+                .map_err(|_| format_err("FastxReader lock poisoned"))?;
+            let reader = guard
+                .as_mut()
+                .ok_or_else(|| format_err("I/O operation on closed FastxReader"))?;
+            match reader.read_next() {
+                Ok(Some(rec)) => Ok(Some(Record::from_rammap(rec))),
+                Ok(None) => Ok(None),
+                Err(err) => Err(fastx_err_to_py(err)),
             }
-            Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
-        }
+        })
+    }
+
+    /// Read records until cumulative bases reach or exceed `batch_size`.
+    /// Returns `(records, is_eof)`.
+    fn read_batch(&self, py: Python<'_>, batch_size: u64) -> PyResult<(Vec<Record>, bool)> {
+        py.detach(|| {
+            let mut guard = self
+                .reader
+                .lock()
+                .map_err(|_| format_err("FastxReader lock poisoned"))?;
+            let reader = guard
+                .as_mut()
+                .ok_or_else(|| format_err("I/O operation on closed FastxReader"))?;
+            let (seqs, is_eof) = reader.read_batch(batch_size).map_err(fastx_err_to_py)?;
+            let records = seqs
+                .into_iter()
+                .map(|(name, seq)| Record::from_name_seq(name, seq))
+                .collect();
+            Ok((records, is_eof))
+        })
     }
 }
 
-/// Read all sequences from a FASTA file into memory.
-/// Returns a list of (name, sequence) pairs.
-#[gen_stub_pyfunction]
+/// Read all records from a FASTA/FASTQ file into memory.
 #[pyfunction]
-pub fn read_fasta<'py>(py: Python<'py>, path: std::path::PathBuf) -> PyResult<Vec<PySeq<'py>>> {
-    match rammap::fasta::read_fasta(path) {
-        Ok(seqs) => {
-            let py_seqs = seqs
-                .into_iter()
-                .map(|(n, s)| (n, PyBytes::new(py, &s)))
-                .collect();
-            Ok(py_seqs)
-        }
-        Err(e) => Err(pyo3::exceptions::PyIOError::new_err(e.to_string())),
-    }
+pub fn read_fasta(py: Python<'_>, path: PathBuf) -> PyResult<Vec<Record>> {
+    py.detach(move || {
+        let seqs = rammap::fasta::read_fasta(path).map_err(io_or_format_err)?;
+        Ok(seqs
+            .into_iter()
+            .map(|(name, seq)| Record::from_name_seq(name, seq))
+            .collect())
+    })
 }
 
-/// Parse FASTA from a byte slice (works with mmap or regular buffers)
-/// Returns a list of (name, sequence) pairs.
-#[gen_stub_pyfunction]
+/// Parse FASTA records directly from any contiguous 1D byte buffer (`bytes`,
+/// `bytearray`, `memoryview`, or `mmap`).
 #[pyfunction]
-pub fn parse_fasta_bytes<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyBytes>,
-) -> PyResult<Vec<PySeq<'py>>> {
-    match rammap::fasta::parse_fasta_bytes(data.as_bytes()) {
-        Ok(seqs) => {
-            let py_seqs = seqs
-                .into_iter()
-                .map(|(n, s)| (n, PyBytes::new(py, &s)))
-                .collect();
-            Ok(py_seqs)
-        }
-        Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
-    }
+pub fn parse_fasta_bytes(py: Python<'_>, data: ByteInput) -> PyResult<Vec<Record>> {
+    py.detach(|| {
+        let seqs = rammap::fasta::parse_fasta_bytes(data.as_slice()).map_err(io_or_format_err)?;
+        Ok(seqs
+            .into_iter()
+            .map(|(name, seq)| Record::from_name_seq(name, seq))
+            .collect())
+    })
 }

@@ -58,14 +58,13 @@ Create a new branch for your feature or bugfix:
 git checkout -b feature/my-new-feature
 ```
 
-Use our `just` task runner to install the project in editable mode, compile the Rust extensions, build Python stubs, and set up your virtual environment:
+Use our `just` task runner to install the project in editable mode, compile the Rust extension, and set up your virtual environment:
 
 ```console
 just install
 ```
 
-(Note: Whenever you make changes to the `.rs` files in the `src/` directory, you will need to re-run the `just install`
-command to recompile the PyO3 bindings and regenerate the stubs).
+(`pyproject.toml` configures `[tool.uv] cache-keys` across `src/**/*.rs` and `Cargo.toml`, so subsequent `uv run` or `just test` invocations automatically recompile the PyO3 extension when Rust sources change.)
 
 ## Testing and Benchmarks
 
@@ -83,7 +82,7 @@ just test
 Our documentation is built using Zensical. The site is automatically deployed via GitHub Actions, but you should
 preview your changes locally before submitting a PR.
 
-Make your changes to the `README.md` or `CONTRIBUTING.md` files in the root directory (they will be copied to `docs/` automatically during the build), or update the Python docstrings.
+Make your changes to the `README.md`, `CHANGELOG.md`, or `CONTRIBUTING.md` files in the root directory (they will be copied to `docs/` automatically during the build), or update the Python docstrings.
 
 Start the local live-reloading server:
 
@@ -93,7 +92,7 @@ just docs
 
 Open http://localhost:8000 in your browser.
 
-(Note: Do not commit the `site/`, `docs/index.md`, or `docs/contributing.md` files to version control as they are generated dynamically).
+(Note: Do not commit the `site/`, `docs/index.md`, `docs/contributing.md`, or `docs/CHANGELOG.md` files to version control as they are generated dynamically).
 
 ## Submitting a Pull Request
 When you are ready to share your code:
