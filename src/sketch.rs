@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Single k-mer / strobemer seed with both decoded attributes and raw packed `(x, y)` words.
-#[pyclass(module = "rammappy._rammappy", frozen, eq, from_py_object)]
+#[pyclass(module = "rammappy._rammappy", frozen, eq, skip_from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Minimizer {
     #[pyo3(get)]

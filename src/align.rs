@@ -187,7 +187,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PresetArg {
 }
 
 /// Structured CIGAR operation `(len, op)`.
-#[pyclass(module = "rammappy._rammappy", frozen, eq, from_py_object)]
+#[pyclass(module = "rammappy._rammappy", frozen, eq, skip_from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CigarElement {
     #[pyo3(get)]

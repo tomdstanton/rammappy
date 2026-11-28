@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (while pre-`1.0`, minor `0.y.0` releases may include breaking API changes).
 
-## [0.2.0] - 2026-11-27
+## [0.2.0] - 2026-11-28
 
 ### Breaking Changes
 
@@ -44,6 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added PEP 3118 buffer support on `Record` (`memoryview(record)`, `record.sequence_view`, `record.quality_view`), optional context-manager deterministic cleanup on `FastxReader` (`with FastxReader(...) as r:`, `r.close()`, `r.closed`), and `SequenceStreamer` base class with `Iterator[Record]` support on `FastaStreamer` and `FastqStreamer`.
 - Added `Index` container operations (`len(index)`, `name in index`, `index[idx]`, `index[name]`, `index.has_sequences`, `aligner.index`) and full Python 3.12 type stubs (`_rammappy.pyi` + `py.typed`).
 
-## [0.1.6] — Previous Release
+## [0.1.3] - 2026-07-23
 
-- Initial `0.1.x` prototype bindings over `rammap-core`.
+- Previous `0.1.x` release over `rammap-core`.
