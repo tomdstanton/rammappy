@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (while pre-`1.0`, minor `0.y.0` releases may include breaking API changes).
 
+## [0.3.0] - 2026-11-30
+
+### Added
+
+- **Upgraded core engine to `rammap-core = "1.2.0"`**: Incorporates upstream `minimap2 .mmi` index reader compatibility, banded Suzuki-Kasahara SIMD global/local/extension DP kernels with bounded thread-local scratch caching, `JumpDb` (`-j`) short-exon splice recovery, `ds:Z` microhomology difference strings, and `Preset.Sr` `mid_occ` calibration fixes.
+- **SIMD Pairwise Dynamic Programming (`rammappy.dp`)**:
+  - Added `PairwiseAligner`, `DpMode` (`Global`, `Local`, `SemiGlobal`, `Extension`), `DpScoring` (supporting both single- and dual-affine gap penalties), `DpAlignment`, and CSR/SoA `DpAlignmentBatch` (`scores`, `query_starts`, `query_ends`, `target_starts`, `target_ends`, `cigar_offsets`, `cigar_data`).
+  - Added process-level `set_dp_cache_cap_mb()`, `DEFAULT_DP_CACHE_CAP_MB` (`128`), `DP_CACHE_UNBOUNDED` (`0`), `SimdCap` (`Auto`, `Avx2`, `Sse`, `Scalar`), and `set_simd_cap()`.
+- **Structured Paired-End Alignment (`map_pair` & `PairedMappingBatch`)**:
+  - Added `Aligner.map_pair()` and `Aligner.map_pairs_batch()` driving `rammap`'s multi-segment seeding and `pair_alignments` directly without PAF-string round-tripping, returning structured `MappingIterator` pairs or a `PairedMappingBatch` (`.read1`, `.read2`, `total_mappings`, indexing/iteration over `(QueryMappings, QueryMappings)`).
+- **SAM-faithful `FullCigar`, `sa_tag`, `ds:Z`, `cs_long`, and `JumpDb` (`-j`)**:
+  - Added `FullCigar` (`cigar`, `ops`, `packed`, `seq_range`, `len()`) via `Mapping.full_cigar`, plus `CigarElement.consumes_query`.
+  - Added `Mapping.sa_tag` (`SA:Z` chimeric sibling tag), `Mapping.ds` (`ds:Z` tag via `do_ds=True`), `Mapping.query_len`, `Mapping.is_zdrop_rescued`, and `Mapping.is_proper_pair`, plus `MappingBatch.query_lens`, `MappingBatch.is_zdrop_rescued`, and `MappingBatch.is_proper_pair` zero-copy `memoryview` columns.
+  - Added `cs_long: bool = False`, `do_ds: bool = False`, `mid_occ_frac: float = 2e-4`, and `jump_bed: PathInput | None = None` on `Aligner` constructors plus `Aligner.with_jump_bed(path)`.
+- **Streaming `IndexBuilder`, Buffer Index I/O, and Auto-Sniffing `from_reference`**:
+  - Added `IndexBuilder` (`add()`, `finish()`, `num_sequences`, `total_bases`, `finished`) for low-RSS streaming index construction.
+  - Added `Index.is_index_file(path)` (sniffing `RMMI` and `minimap2` `MMI\x02` magic bytes), `Index.load_bytes(buffer)`, and `Index.to_bytes()`.
+  - Added `Aligner.from_reference(path, ...)` and `k`, `w`, `is_hpc`, `max_occ` overrides on `Aligner.from_fasta()`.
+
+### Fixed
+
+- **`Mapping.is_supplementary` & `MappingBatch.is_supplementary` SAM `0x800` semantics**: Fixed `is_supplementary` so independent chimeric multi-chain primary hits report `True` (`!is_secondary && !sam_pri`), while exposing z-drop split provenance separately on `is_zdrop_rescued`.
+- **Smart / lazy Rayon thread-pool execution**:
+  - `threads=1` (default) no longer spawns per-`Aligner` OS worker threads; `map`, `map_batch`, `map_pair`, `map_pairs_batch`, and `PairwiseAligner` execute sequentially on the GIL-detached calling thread reusing a single scratch state, and internal `rammap-core` `par_iter()` calls (`Index.build`, `IndexBuilder.finish`, `AlignFlags.PAR_CHAIN`) are bounded by a lazy process-wide 1-thread pool.
+  - `threads=0` executes directly on Rayon's shared global pool (`num_cpus`) instead of allocating duplicate `num_cpus` thread pools per `Aligner`.
+  - `threads>1` allocates its `ThreadPool` lazily on first parallel use and shares it across `Aligner.from_fasta()` and `.with_*()` builders (eliminating duplicate pool creation).
+- **`MapOptions.from_preset()` `chn_pen_skip` scaling**: Fixed `MapOptions.from_preset()` to scale both `chn_pen_gap` and `chn_pen_skip` by `0.01 * k` via `rammap::api::finalize_options`.
+
 ## [0.2.0] - 2026-11-28
 
 ### Breaking Changes

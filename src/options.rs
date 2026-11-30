@@ -5,7 +5,7 @@ use rammap::align::map::{
     AlignFlags, AlignmentParams, ChainingParams, FilteringParams, MapOptions, PairedEndParams,
     ScoringParams, SeedingParams,
 };
-use rammap::api::{Preset as RustPreset, apply_preset_str};
+use rammap::api::{Preset as RustPreset, apply_preset_str, finalize_options};
 use std::collections::HashMap;
 
 static ALIGN_FLAGS_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -1297,8 +1297,9 @@ impl PyMapOptions {
             .expect("all Preset variants are valid");
         }
         if let Some(explicit_k) = k {
-            opt.chaining.chn_pen_gap =
-                (opt.chaining.chain_gap_scale as f64 * 0.01 * (explicit_k as f64)) as f32;
+            finalize_options(&mut opt, explicit_k);
+        } else if preset.as_option().is_none() {
+            finalize_options(&mut opt, eff_k);
         }
         opt.flags.insert(AlignFlags::OUT_CIGAR);
         opt.into()

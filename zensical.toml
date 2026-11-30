@@ -9,6 +9,7 @@ nav = [
     { "API Reference" = [
         { "Overview" = "api/index.md" },
         { "Align" = "api/align.md" },
+        { "Pairwise DP" = "api/dp.md" },
         { "Options & Flags" = "api/options.md" },
         { "Sketch" = "api/sketch.md" },
         { "IO / FASTA" = "api/fasta.md" },

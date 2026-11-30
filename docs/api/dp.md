@@ -1,0 +1,3 @@
+# Pairwise DP
+
+::: rammappy.dp

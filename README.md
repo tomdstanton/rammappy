@@ -25,8 +25,8 @@
 - **Zero third-party dependencies**: Pure Rust extension + Python standard library (`collections.abc.Buffer` & `memoryview`).
 - **PEP 3118 zero-copy FFI in both directions**:
   - **Inputs**: Accept `bytes`, `bytearray`, `memoryview` slices, `mmap.mmap`, or `Record` instances directly without copying (strictly rejecting `str`).
-  - **Outputs**: `MappingBatch` and `Sketch` expose contiguous Struct-of-Arrays `memoryview` columns (`offsets`, `scores`, `target_ids`, `cigar_data`, `cigar_offsets`, etc.) that work natively in Python stdlib *and* wrap in $O(1)$ zero-copy via `numpy.asarray(...)` or `pyarrow`.
-- **Immutable & thread-safe (`#[pyclass(frozen)]`)**: `Index` and `Aligner` share `Arc<Index>` in $O(1)$ without serialization, and `map_batch` runs lock-free across an isolated Rayon thread pool with per-worker DP/chaining scratch reuse.
+  - **Outputs**: `MappingBatch`, `PairedMappingBatch`, `DpAlignmentBatch`, and `Sketch` expose contiguous Struct-of-Arrays `memoryview` columns (`offsets`, `scores`, `target_ids`, `cigar_data`, `cigar_offsets`, etc.) that work natively in Python stdlib *and* wrap in $O(1)$ zero-copy via `numpy.asarray(...)` or `pyarrow`.
+- **Immutable & thread-safe (`#[pyclass(frozen)]`)**: `Index` and `Aligner` share `Arc<Index>` in $O(1)$ without serialization. Single-thread (`threads=1`, the default) runs sequentially on the GIL-detached calling thread without spawning OS threads, `threads=0` shares Rayon's global pool, and `threads>1` lazily allocates an isolated worker pool with per-worker DP/chaining scratch reuse.
 
 ## 🔧 Installing
 
@@ -68,25 +68,26 @@ for record in streamer:
     assert isinstance(record, rammappy.Record)
 ```
 
-### 🧠 Building an In-Memory `Index` & `Aligner`
+### 🧠 Building an In-Memory or Streaming `Index` & `Aligner`
 
-`Index.build` accepts `Record` instances or `(name, sequence)` byte-buffer tuples:
+`Index.build`, `IndexBuilder`, and `Index.load_bytes` / `Index.to_bytes` support in-memory, low-RSS streaming, and serialized buffer workflows, while `Aligner.from_reference` auto-detects `.mmi` / `RMMI` index files vs FASTA/FASTQ references via magic-byte sniffing:
 
 ```python
 import rammappy
 
-records = [
-    rammappy.Record(b"chr1", b"ACGT" * 1000),
-    rammappy.Record(b"chr2", b"TGCA" * 1000),
-]
-
-index = rammappy.Index.build(records, k=15, w=10, threads=4)
+# Stream contigs one-by-one without holding all raw FASTA bytes in memory at once
+builder = rammappy.IndexBuilder(k=15, w=10, threads=4)
+builder.add(b"chr1", b"ACGT" * 1000)
+builder.add(b"chr2", b"TGCA" * 1000)
+index = builder.finish()
 assert b"chr1" in index
-assert index[b"chr1"][:4] == b"ACGT"
+
+# In-memory index round-trip (also supports minimap2 .mmi files via Index.load / load_bytes)
+raw_rmmi = index.to_bytes()
+reloaded = rammappy.Index.load_bytes(memoryview(raw_rmmi))
 
 # Share Arc<Index> in O(1) across one or more immutable Aligners
-# Pass preset=None for pure minimap2 -c defaults without preset overrides
-aligner = rammappy.Aligner(index, preset=rammappy.Preset.Sr, threads=4)
+aligner = rammappy.Aligner(reloaded, preset=rammappy.Preset.Sr, threads=4)
 ```
 
 ### ⚙️ Immutable Configuration (`MapOptions` & `AlignFlags`)
@@ -129,6 +130,40 @@ cigar_offsets = batch.cigar_offsets
 cigar_data = batch.cigar_data  # BAM uint32 words: (op_len << 4) | op_code
 
 q0_scores = scores[offsets[0] : offsets[1]]
+```
+
+### 👯 Paired-End Mapping (`map_pair` & `PairedMappingBatch`)
+
+`Aligner.map_pair` and `Aligner.map_pairs_batch` run native structured paired-end rescue and proper-pair scoring (`is_proper_pair`), preserving full CIGAR (`full_cigar`), chimeric `sa_tag`, and mate-separated zero-copy `MappingBatch` views:
+
+```python
+pairs = [
+    (b"frag1", r1_seq, r2_seq),
+]
+
+pe_batch = aligner.map_pairs_batch(pairs)
+r1_hits, r2_hits = pe_batch[0]
+if r1_hits and r2_hits:
+    assert r1_hits[0].is_proper_pair
+    full = r1_hits[0].full_cigar  # FullCigar with leading/trailing S/H clips & seq_range
+```
+
+### ⚡ SIMD Pairwise Dynamic Programming (`rammappy.dp`)
+
+`PairwiseAligner` exposes `rammap`'s SIMD Needleman-Wunsch (`Global`), Smith-Waterman (`Local`), banded single/dual-affine `SemiGlobal`, and Z-drop seed `Extension` kernels directly without building an index:
+
+```python
+from rammappy.dp import DpMode, DpScoring, PairwiseAligner
+
+dp_aligner = PairwiseAligner(
+    DpMode.Global,
+    scoring=DpScoring(match_score=2, mismatch_penalty=4, gap_open=4, gap_extend=2),
+)
+aln = dp_aligner.align(b"ACGTACGT", b"ACGTTCGT")
+assert aln.cigar == b"8M"
+
+dp_batch = dp_aligner.align_batch([(b"ACGTACGT", b"ACGTTCGT"), (b"AAAA", b"AAAT")])
+assert len(dp_batch.scores) == 2
 ```
 
 ### 📊 Polymorphic Sequence Sketchers (`Sketcher` -> `Sketch`)
